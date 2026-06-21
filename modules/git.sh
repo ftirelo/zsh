@@ -109,6 +109,18 @@ _gcdw() {
 }
 compdef _gcdw gcdw
 
+# Run depot_tools `git rebase-update`, then sync Claude Code routine SKILL.md files from the
+# personal-tracking registry. A pure fast-forward `git rebase-update` fires no git hook, so the
+# personal-tracking post-merge/post-rewrite hooks miss it; this wrapper runs the sync afterward.
+# The sync script is idempotent and the `-f` guard makes `rbu` a no-op in repos that don't have
+# it, so `rbu` is safe to use anywhere. Use `rbu` in place of `git rebase-update`.
+rbu() {
+  local root
+  git rebase-update "$@"
+  root=$(git rev-parse --show-toplevel 2>/dev/null) || return
+  [ -f "$root/scripts/sync-routines.mjs" ] && node "$root/scripts/sync-routines.mjs"
+}
+
 # gsync — sync allowlisted local checkouts with their remotes.
 #
 # For every repo on the allowlist (or just the ones named as arguments) this
@@ -199,10 +211,12 @@ _gsync-one() {
     local deps_before
     deps_before="$(_gsync-deps-id "$dir")"
 
-    # `--keep-going` aborts a conflicting branch's rebase (leaving it untouched)
-    # and carries on, instead of stopping at the first conflict.
+    # `rbu` runs `git rebase-update` and then syncs Claude Code routines — a no-op outside
+    # personal-tracking — closing the gap where a fast-forward rebase fires no git hook.
+    # `--keep-going` aborts a conflicting branch's rebase (leaving it untouched) and carries
+    # on, instead of stopping at the first conflict.
     local out
-    out="$(cd "$dir" && git rebase-update --keep-going 2>&1)"
+    out="$(cd "$dir" && rbu --keep-going 2>&1)"
     [[ -n "$out" ]] && print -r -- "$out" | sed 's/^/    /'
 
     # The branches rebase-update reported as not cleanly rebased. The array
