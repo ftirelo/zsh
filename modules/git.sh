@@ -137,10 +137,12 @@ rbu() {
 # `main` from `origin/main` afterward so a repo is never left without it, and
 # checks `main` out if rebase-update left HEAD detached.
 #
-# rebase-update only touches branches that have an upstream, so locally-created
-# branches (Claude Code worktrees, deps automation) never get cleaned up on their
-# own. gsync prunes the ones provably merged into `origin/main`; branches checked
-# out in a worktree, or carrying unmerged commits, are left alone.
+# rebase-update leaves two kinds of local branch behind, and gsync cleans up both.
+# A branch whose remote upstream was deleted (its PR merged and the remote head
+# reaped) is removed outright. A branch that never had an upstream is removed once
+# it is contained in `origin/main` — by ancestry or by squash-merge. A branch
+# checked out in a worktree, or an untracked branch with unmerged commits, is
+# always left alone.
 #
 # Once a repo settles on `main`, gsync runs `npm install` for it — but only when
 # the sync changed the lockfile (or `node_modules` is missing). Node projects
@@ -200,30 +202,75 @@ _gsync-maybe-npm-install() {
     fi
 }
 
-# _gsync-prune-merged-orphans <repo-dir>
-# Delete the branches rebase-update can't: those with no upstream that are
-# already fully merged into origin/main. A branch checked out in any worktree
-# (the current branch included) can't be deleted, so it's skipped; any branch
-# carrying commits not yet on origin/main is left alone. No-op without origin/main.
-_gsync-prune-merged-orphans() {
+# _gsync-is-merged <repo-dir> <branch>
+# True if <branch> is already contained in origin/main, either by ancestry (a
+# merge commit or fast-forward landed its commits) or by patch-equivalence (a
+# squash merge replayed its diff under a new commit). The squash check builds a
+# throwaway commit holding the branch's tree on top of its merge-base with main,
+# then asks `git cherry` whether main already carries an equivalent patch. The
+# probe commit's identity is pinned so the check never depends on repo git config.
+_gsync-is-merged() {
+    local dir="$1" branch="$2"
+
+    # Fast path: the branch tip is already an ancestor of origin/main.
+    git -C "$dir" merge-base --is-ancestor "$branch" origin/main 2>/dev/null && return 0
+
+    # Squash-merge path: compare the branch's cumulative diff against origin/main.
+    local base tree probe
+    base="$(git -C "$dir" merge-base "$branch" origin/main 2>/dev/null)" || return 1
+    [[ -n "$base" ]] || return 1
+    tree="$(git -C "$dir" rev-parse "$branch^{tree}" 2>/dev/null)" || return 1
+    probe="$(GIT_AUTHOR_NAME=gsync GIT_AUTHOR_EMAIL=gsync@local \
+             GIT_COMMITTER_NAME=gsync GIT_COMMITTER_EMAIL=gsync@local \
+             git -C "$dir" commit-tree "$tree" -p "$base" -m squash-probe 2>/dev/null)" || return 1
+    # `git cherry` prefixes a commit with '-' when an equivalent patch is upstream.
+    [[ "$(git -C "$dir" cherry origin/main "$probe" 2>/dev/null)" == -* ]]
+}
+
+# _gsync-prune-branches <repo-dir>
+# Clean up the local branches rebase-update won't:
+#
+#   * Branches whose remote upstream was deleted (:gone). A reaped upstream means
+#     the PR merged or closed and the remote head was removed, so the local copy
+#     is force-deleted regardless of merge status.
+#   * Branches that never had an upstream but are already contained in origin/main
+#     (by ancestry or squash-merge). Untracked branches with unmerged work survive.
+#
+# A branch checked out in any worktree (the current branch included) can't be
+# deleted, so it is always skipped. Branches with a live upstream belong to
+# rebase-update and are left untouched.
+_gsync-prune-branches() {
     local dir="$1"
 
-    git -C "$dir" show-ref --verify --quiet refs/remotes/origin/main || return 0
+    local has_main=false
+    git -C "$dir" show-ref --verify --quiet refs/remotes/origin/main && has_main=true
 
     # Branches checked out in a worktree can't be deleted — collect them to skip.
     local -a checked_out
     checked_out=( ${(f)"$(git -C "$dir" worktree list --porcelain |
         awk '/^branch refs\/heads\// { sub("refs/heads/", "", $2); print $2 }')"} )
 
-    local name upstream
-    git -C "$dir" for-each-ref --format='%(refname:short)%09%(upstream)' refs/heads |
-    while IFS=$'\t' read -r name upstream; do
+    local name upstream track
+    git -C "$dir" for-each-ref \
+        --format='%(refname:short)%09%(upstream)%09%(upstream:track,nobracket)' refs/heads |
+    while IFS=$'\t' read -r name upstream track; do
         [[ -n "$name" ]] || continue
-        [[ -z "$upstream" ]] || continue                   # rebase-update owns tracked branches
         (( ${checked_out[(Ie)$name]} )) && continue        # can't delete a checked-out branch
-        git -C "$dir" merge-base --is-ancestor "$name" origin/main 2>/dev/null || continue
+
+        if [[ -n "$upstream" ]]; then
+            # Tracked branch: rebase-update owns it unless its upstream is gone.
+            [[ "$track" == "gone" ]] || continue
+            if git -C "$dir" branch -D "$name" >/dev/null 2>&1; then
+                echo "    ➜ Pruned (upstream gone): $name"
+            fi
+            continue
+        fi
+
+        # Untracked branch: prune only when provably contained in origin/main.
+        $has_main || continue
+        _gsync-is-merged "$dir" "$name" || continue
         if git -C "$dir" branch -D "$name" >/dev/null 2>&1; then
-            echo "    ➜ Pruned merged orphan: $name"
+            echo "    ➜ Pruned (merged): $name"
         fi
     done
 }
@@ -283,10 +330,11 @@ _gsync-one() {
         fi
     fi
 
-    # rebase-update only manages branches with an upstream, so locally-created
-    # branches (Claude Code worktrees, deps automation) pile up forever once
-    # their work merges. Prune the ones that are provably merged into origin/main.
-    _gsync-prune-merged-orphans "$dir"
+    # rebase-update never reaps a branch whose remote upstream was deleted, nor a
+    # squash-merged branch (its commits never land verbatim on main), so these pile
+    # up forever. Prune branches with a gone upstream, plus untracked branches now
+    # contained in origin/main.
+    _gsync-prune-branches "$dir"
 
     # Refresh dependencies if the sync moved them (main checkout only).
     _gsync-maybe-npm-install "$dir" "$deps_before"
