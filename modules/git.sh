@@ -132,8 +132,15 @@ rbu() {
 # was — and the remaining branches are still updated. The untouched branches are
 # listed at the end so you know what to resolve by hand.
 #
-# If `git rebase-update` finishes with no branch checked out (HEAD detached,
-# e.g. every local branch was merged and cleaned up), gsync checks out `main`.
+# `git rebase-update` deletes any fully-merged branch that isn't the one checked
+# out — `main` included, when a sync runs from a feature branch. gsync recreates
+# `main` from `origin/main` afterward so a repo is never left without it, and
+# checks `main` out if rebase-update left HEAD detached.
+#
+# rebase-update only touches branches that have an upstream, so locally-created
+# branches (Claude Code worktrees, deps automation) never get cleaned up on their
+# own. gsync prunes the ones provably merged into `origin/main`; branches checked
+# out in a worktree, or carrying unmerged commits, are left alone.
 #
 # Once a repo settles on `main`, gsync runs `npm install` for it — but only when
 # the sync changed the lockfile (or `node_modules` is missing). Node projects
@@ -193,6 +200,34 @@ _gsync-maybe-npm-install() {
     fi
 }
 
+# _gsync-prune-merged-orphans <repo-dir>
+# Delete the branches rebase-update can't: those with no upstream that are
+# already fully merged into origin/main. A branch checked out in any worktree
+# (the current branch included) can't be deleted, so it's skipped; any branch
+# carrying commits not yet on origin/main is left alone. No-op without origin/main.
+_gsync-prune-merged-orphans() {
+    local dir="$1"
+
+    git -C "$dir" show-ref --verify --quiet refs/remotes/origin/main || return 0
+
+    # Branches checked out in a worktree can't be deleted — collect them to skip.
+    local -a checked_out
+    checked_out=( ${(f)"$(git -C "$dir" worktree list --porcelain |
+        awk '/^branch refs\/heads\// { sub("refs/heads/", "", $2); print $2 }')"} )
+
+    local name upstream
+    git -C "$dir" for-each-ref --format='%(refname:short)%09%(upstream)' refs/heads |
+    while IFS=$'\t' read -r name upstream; do
+        [[ -n "$name" ]] || continue
+        [[ -z "$upstream" ]] || continue                   # rebase-update owns tracked branches
+        (( ${checked_out[(Ie)$name]} )) && continue        # can't delete a checked-out branch
+        git -C "$dir" merge-base --is-ancestor "$name" origin/main 2>/dev/null || continue
+        if git -C "$dir" branch -D "$name" >/dev/null 2>&1; then
+            echo "    ➜ Pruned merged orphan: $name"
+        fi
+    done
+}
+
 # _gsync-one <repo-dir>
 # Sync a single checkout. Returns 1 if any branch was left untouched.
 _gsync-one() {
@@ -228,6 +263,17 @@ _gsync-one() {
         grab { grab = 0 }
     ')"} )
 
+    # rebase-update reaps any fully-merged branch that isn't currently checked
+    # out — main included. When a sync runs from a feature branch, main is both
+    # merged and not current, so it gets deleted. Recreate it from origin/main so
+    # the repo is never left without its main branch.
+    if ! git -C "$dir" show-ref --verify --quiet refs/heads/main \
+       && git -C "$dir" show-ref --verify --quiet refs/remotes/origin/main; then
+        if git -C "$dir" branch main origin/main >/dev/null 2>&1; then
+            echo "    ➜ Recreated main (rebase-update had deleted it)."
+        fi
+    fi
+
     # Land on main if rebase-update left HEAD detached (no current branch).
     if [[ -z "$(git -C "$dir" branch --show-current)" ]]; then
         if git -C "$dir" checkout main >/dev/null 2>&1; then
@@ -236,6 +282,11 @@ _gsync-one() {
             echo "    Warning: no branch checked out and could not switch to main."
         fi
     fi
+
+    # rebase-update only manages branches with an upstream, so locally-created
+    # branches (Claude Code worktrees, deps automation) pile up forever once
+    # their work merges. Prune the ones that are provably merged into origin/main.
+    _gsync-prune-merged-orphans "$dir"
 
     # Refresh dependencies if the sync moved them (main checkout only).
     _gsync-maybe-npm-install "$dir" "$deps_before"
